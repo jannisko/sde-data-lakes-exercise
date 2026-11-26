@@ -1,0 +1,9 @@
+[package]
+name = "sde-data-lakes-exercise"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+polars = { version = "0.55.2", features = ["parquet"] }
+serde_json = "1.0.154"
+tungstenite = { version = "0.30.0", features = ["native-tls"] }
