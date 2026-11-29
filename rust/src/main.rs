@@ -16,6 +16,13 @@ fn main() {
         };
         let event: Value = serde_json::from_str(&text).unwrap();
 
-        println!("{}", event.as_str().unwrap());
+        // Besides commits (records being created, updated or deleted in a
+        // user's repository), the stream also contains `identity` and
+        // `account` events, which we are not interested in.
+        if event["kind"] != "commit" {
+            continue;
+        }
+
+        println!("{}", event["commit"]["collection"].as_str().unwrap());
     }
 }
