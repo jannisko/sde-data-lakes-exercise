@@ -6,6 +6,9 @@ This makes it very easy to consume from any programming language.
 
 In a language of your choice (this repository contains templates for Python and Rust), you will be consuming this streaming data, saving it into Parquet files in your data lake, dealing with batching and compaction, and dealing with multiple writers.
 
+> [!NOTE]
+> Step by step solutions for the tasks can be found in the commit history of the `solutions` branch.
+
 ### 0. Raw Events
 
 Using a websocket library, open the Firehose at "wss://jetstream1.us-east.bsky.network/subscribe", parse each individual event as json, and print them out to get a feel for the structure.
