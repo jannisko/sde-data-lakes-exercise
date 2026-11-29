@@ -1,0 +1,3 @@
+[submodule "slides/tud-db-typst-slide-template"]
+	path = slides/tud-db-typst-slide-template
+	url = git@github.com:jannisko/tud-db-typst-slide-template.git
