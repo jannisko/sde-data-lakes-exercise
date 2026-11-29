@@ -41,6 +41,11 @@ def main():
     buffers = {collection: [] for collection in SCHEMAS}
     last_flush = time.time()
 
+    # Compaction runs whenever a new minute (or hour) has started since the
+    # last flush. Both are counted since the Unix epoch.
+    last_minute = int(time.time()) // 60
+    last_hour = int(time.time()) // 3600
+
     with connect(
         "wss://jetstream1.us-east.bsky.network/subscribe"
         "?wantedCollections=app.bsky.feed.like&wantedCollections=app.bsky.feed.post"
@@ -69,13 +74,41 @@ def main():
             buffers[commit["collection"]].append(row)
 
             if time.time() - last_flush >= 5:
+                now = int(time.time())
+                minute = now // 60
+                hour = now // 3600
+
                 for collection, rows in buffers.items():
+                    directory = LAKE_DIR / collection
+
                     pl.DataFrame(rows, schema=SCHEMAS[collection]).write_parquet(
-                        LAKE_DIR / collection / f"{time.time_ns()}.parquet"
+                        directory / f"raw_{time.time_ns()}.parquet"
                     )
                     rows.clear()
 
+                    # The file prefixes tell the compaction levels apart, so
+                    # each level only merges the files of the level below.
+                    if minute != last_minute:
+                        raw_files = list(directory.glob("raw_*.parquet"))
+                        pl.concat(
+                            pl.read_parquet(file) for file in raw_files
+                        ).write_parquet(directory / f"minute_{last_minute}.parquet")
+                        for file in raw_files:
+                            file.unlink()
+
+                    # A new hour is always also a new minute, so the minute
+                    # file written just above is included here.
+                    if hour != last_hour:
+                        minute_files = list(directory.glob("minute_*.parquet"))
+                        pl.concat(
+                            pl.read_parquet(file) for file in minute_files
+                        ).write_parquet(directory / f"hour_{last_hour}.parquet")
+                        for file in minute_files:
+                            file.unlink()
+
                 last_flush = time.time()
+                last_minute = minute
+                last_hour = hour
 
 
 if __name__ == "__main__":
