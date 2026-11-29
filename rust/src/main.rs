@@ -1,4 +1,5 @@
-use std::fs::{File, create_dir_all, read_dir, remove_file};
+use std::collections::HashMap;
+use std::fs::{File, create_dir_all, read_to_string, remove_file, rename, write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,6 +11,18 @@ fn main() {
     let lake = Path::new("lake");
     create_dir_all(lake.join("app.bsky.feed.like")).unwrap();
     create_dir_all(lake.join("app.bsky.feed.post")).unwrap();
+
+    // The manifest of each collection lists the files that currently make up
+    // its table; files not listed in it must be ignored by readers. We keep a
+    // copy in memory, which is only safe because this is the only writer.
+    let mut manifests: HashMap<&str, Vec<String>> = HashMap::new();
+    for collection in ["app.bsky.feed.like", "app.bsky.feed.post"] {
+        let manifest = match read_to_string(lake.join(collection).join("manifest.json")) {
+            Ok(text) => serde_json::from_str(&text).unwrap(),
+            Err(_) => Vec::new(),
+        };
+        manifests.insert(collection, manifest);
+    }
 
     // Writing a file per event would produce a huge number of tiny files, so
     // we collect events in memory and write one file per collection every
@@ -46,6 +59,8 @@ fn main() {
         }
 
         if last_flush.elapsed() >= Duration::from_secs(5) {
+            // Parquet is a columnar format, so we extract the fields column by
+            // column. As in step 3, missing fields become `None` (i.e. NULL).
             let likes_frame = df!(
                 "did" => likes.iter().map(|event| event["did"].as_str()).collect::<Vec<_>>(),
                 "time_us" => likes.iter().map(|event| event["time_us"].as_i64()).collect::<Vec<_>>(),
@@ -88,84 +103,82 @@ fn main() {
             let minute = now.as_secs() / 60;
             let hour = now.as_secs() / 3600;
 
+            // Files that have been merged into a larger one. They may only be
+            // deleted once no manifest references them anymore.
+            let mut merged_files: Vec<PathBuf> = Vec::new();
+
             for (collection, mut frame) in [
                 ("app.bsky.feed.like", likes_frame),
                 ("app.bsky.feed.post", posts_frame),
             ] {
                 let directory = lake.join(collection);
+                let manifest = manifests.get_mut(collection).unwrap();
 
-                let file = File::create(directory.join(format!("raw_{}.parquet", now.as_nanos())))
+                let raw_name = format!("raw_{}.parquet", now.as_nanos());
+                ParquetWriter::new(File::create(directory.join(&raw_name)).unwrap())
+                    .finish(&mut frame)
                     .unwrap();
-                ParquetWriter::new(file).finish(&mut frame).unwrap();
+                manifest.push(raw_name);
 
-                // The file prefixes tell the compaction levels apart, so each
-                // level only merges the files of the level below.
                 if minute != last_minute {
-                    let raw_files: Vec<PathBuf> = read_dir(&directory)
-                        .unwrap()
-                        .map(|entry| entry.unwrap().path())
-                        .filter(|path| {
-                            path.file_name()
-                                .unwrap()
-                                .to_str()
-                                .unwrap()
-                                .starts_with("raw_")
-                        })
+                    let raw_names: Vec<String> = manifest
+                        .iter()
+                        .filter(|name| name.starts_with("raw_"))
+                        .cloned()
                         .collect();
 
                     let mut merged = DataFrame::empty_with_schema(frame.schema());
-                    for path in &raw_files {
+                    for name in &raw_names {
+                        let file = File::open(directory.join(name)).unwrap();
                         merged
-                            .vstack_mut(
-                                &ParquetReader::new(File::open(path).unwrap())
-                                    .finish()
-                                    .unwrap(),
-                            )
+                            .vstack_mut(&ParquetReader::new(file).finish().unwrap())
                             .unwrap();
                     }
-                    let file =
-                        File::create(directory.join(format!("minute_{last_minute}.parquet")))
-                            .unwrap();
-                    ParquetWriter::new(file).finish(&mut merged).unwrap();
+                    let minute_name = format!("minute_{last_minute}.parquet");
+                    ParquetWriter::new(File::create(directory.join(&minute_name)).unwrap())
+                        .finish(&mut merged)
+                        .unwrap();
 
-                    for path in &raw_files {
-                        remove_file(path).unwrap();
-                    }
+                    manifest.retain(|name| !raw_names.contains(name));
+                    manifest.push(minute_name);
+                    merged_files.extend(raw_names.iter().map(|name| directory.join(name)));
                 }
 
-                // A new hour is always also a new minute, so the minute file
-                // written just above is included here.
                 if hour != last_hour {
-                    let minute_files: Vec<PathBuf> = read_dir(&directory)
-                        .unwrap()
-                        .map(|entry| entry.unwrap().path())
-                        .filter(|path| {
-                            path.file_name()
-                                .unwrap()
-                                .to_str()
-                                .unwrap()
-                                .starts_with("minute_")
-                        })
+                    let minute_names: Vec<String> = manifest
+                        .iter()
+                        .filter(|name| name.starts_with("minute_"))
+                        .cloned()
                         .collect();
 
                     let mut merged = DataFrame::empty_with_schema(frame.schema());
-                    for path in &minute_files {
+                    for name in &minute_names {
+                        let file = File::open(directory.join(name)).unwrap();
                         merged
-                            .vstack_mut(
-                                &ParquetReader::new(File::open(path).unwrap())
-                                    .finish()
-                                    .unwrap(),
-                            )
+                            .vstack_mut(&ParquetReader::new(file).finish().unwrap())
                             .unwrap();
                     }
-                    let file =
-                        File::create(directory.join(format!("hour_{last_hour}.parquet"))).unwrap();
-                    ParquetWriter::new(file).finish(&mut merged).unwrap();
+                    let hour_name = format!("hour_{last_hour}.parquet");
+                    ParquetWriter::new(File::create(directory.join(&hour_name)).unwrap())
+                        .finish(&mut merged)
+                        .unwrap();
 
-                    for path in &minute_files {
-                        remove_file(path).unwrap();
-                    }
+                    manifest.retain(|name| !minute_names.contains(name));
+                    manifest.push(hour_name);
+                    merged_files.extend(minute_names.iter().map(|name| directory.join(name)));
                 }
+
+                // Overwriting the manifest in place could let a reader see a
+                // half-written file. Renaming a file over another one is
+                // atomic instead, so readers see either the old or the new
+                // manifest.
+                let temporary_path = directory.join("manifest.json.tmp");
+                write(&temporary_path, serde_json::to_string(manifest).unwrap()).unwrap();
+                rename(&temporary_path, directory.join("manifest.json")).unwrap();
+            }
+
+            for path in &merged_files {
+                remove_file(path).unwrap();
             }
 
             likes.clear();

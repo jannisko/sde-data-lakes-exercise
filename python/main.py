@@ -36,6 +36,17 @@ def main():
     for collection in SCHEMAS:
         (LAKE_DIR / collection).mkdir(parents=True, exist_ok=True)
 
+    # The manifest of each collection lists the files that currently make up
+    # its table; files not listed in it must be ignored by readers. We keep a
+    # copy in memory, which is only safe because this is the only writer.
+    manifests = {}
+    for collection in SCHEMAS:
+        manifest_path = LAKE_DIR / collection / "manifest.json"
+        if manifest_path.exists():
+            manifests[collection] = json.loads(manifest_path.read_text())
+        else:
+            manifests[collection] = []
+
     # Writing a file per event would produce a huge number of tiny files, so we
     # collect rows in memory and write one file per collection every 5 seconds.
     buffers = {collection: [] for collection in SCHEMAS}
@@ -78,33 +89,59 @@ def main():
                 minute = now // 60
                 hour = now // 3600
 
+                # Files that have been merged into a larger one. They may only
+                # be deleted once no manifest references them anymore.
+                merged_files = []
+
                 for collection, rows in buffers.items():
                     directory = LAKE_DIR / collection
+                    manifest = manifests[collection]
 
+                    raw_name = f"raw_{time.time_ns()}.parquet"
                     pl.DataFrame(rows, schema=SCHEMAS[collection]).write_parquet(
-                        directory / f"raw_{time.time_ns()}.parquet"
+                        directory / raw_name
                     )
+                    manifest.append(raw_name)
                     rows.clear()
 
-                    # The file prefixes tell the compaction levels apart, so
-                    # each level only merges the files of the level below.
                     if minute != last_minute:
-                        raw_files = list(directory.glob("raw_*.parquet"))
+                        raw_names = [
+                            name for name in manifest if name.startswith("raw_")
+                        ]
+                        minute_name = f"minute_{last_minute}.parquet"
                         pl.concat(
-                            pl.read_parquet(file) for file in raw_files
-                        ).write_parquet(directory / f"minute_{last_minute}.parquet")
-                        for file in raw_files:
-                            file.unlink()
+                            pl.read_parquet(directory / name) for name in raw_names
+                        ).write_parquet(directory / minute_name)
+                        manifest = [name for name in manifest if name not in raw_names]
+                        manifest.append(minute_name)
+                        merged_files += [directory / name for name in raw_names]
 
-                    # A new hour is always also a new minute, so the minute
-                    # file written just above is included here.
                     if hour != last_hour:
-                        minute_files = list(directory.glob("minute_*.parquet"))
+                        minute_names = [
+                            name for name in manifest if name.startswith("minute_")
+                        ]
+                        hour_name = f"hour_{last_hour}.parquet"
                         pl.concat(
-                            pl.read_parquet(file) for file in minute_files
-                        ).write_parquet(directory / f"hour_{last_hour}.parquet")
-                        for file in minute_files:
-                            file.unlink()
+                            pl.read_parquet(directory / name) for name in minute_names
+                        ).write_parquet(directory / hour_name)
+                        manifest = [
+                            name for name in manifest if name not in minute_names
+                        ]
+                        manifest.append(hour_name)
+                        merged_files += [directory / name for name in minute_names]
+
+                    manifests[collection] = manifest
+
+                    # Overwriting the manifest in place could let a reader see
+                    # a half-written file. Renaming a file over another one is
+                    # atomic instead, so readers see either the old or the new
+                    # manifest.
+                    temporary_path = directory / "manifest.json.tmp"
+                    temporary_path.write_text(json.dumps(manifest))
+                    temporary_path.replace(directory / "manifest.json")
+
+                for file in merged_files:
+                    file.unlink()
 
                 last_flush = time.time()
                 last_minute = minute
