@@ -1,13 +1,45 @@
 import json
 import pathlib
+import time
 
+import polars as pl
 from websockets.sync.client import connect
 
-LAKE_DIR = pathlib.Path(__file__).parent.joinpath("lake")
+LAKE_DIR = pathlib.Path(__file__).parent / "lake"
+
+# Without explicit schemas, polars infers each column's type from the data.
+# A batch in which a field is always missing (e.g. no post has `langs`) would
+# then get the type `Null`, and files of the same table would end up with
+# different schemas randomly.
+SCHEMAS = {
+    "app.bsky.feed.like": {
+        "did": pl.String,
+        "time_us": pl.Int64,
+        "operation": pl.String,
+        "rkey": pl.String,
+        "created_at": pl.String,
+        "subject_uri": pl.String,
+    },
+    "app.bsky.feed.post": {
+        "did": pl.String,
+        "time_us": pl.Int64,
+        "operation": pl.String,
+        "rkey": pl.String,
+        "created_at": pl.String,
+        "text": pl.String,
+        "langs": pl.List(pl.String),
+    },
+}
 
 
 def main():
-    LAKE_DIR.mkdir(exist_ok=True)
+    for collection in SCHEMAS:
+        (LAKE_DIR / collection).mkdir(parents=True, exist_ok=True)
+
+    # Writing a file per event would produce a huge number of tiny files, so we
+    # collect rows in memory and write one file per collection every 5 seconds.
+    buffers = {collection: [] for collection in SCHEMAS}
+    last_flush = time.time()
 
     with connect(
         "wss://jetstream1.us-east.bsky.network/subscribe"
@@ -15,14 +47,10 @@ def main():
     ) as socket:
         while True:
             event = json.loads(socket.recv())
-
             if event["kind"] != "commit":
                 continue
 
             commit = event["commit"]
-
-            # Delete events carry no record, and records may omit optional
-            # fields. Using `.get` turns all of these into `None`.
             record = commit.get("record", {})
 
             row = {
@@ -38,7 +66,16 @@ def main():
                 row["text"] = record.get("text")
                 row["langs"] = record.get("langs")
 
-            print(commit["collection"], row)
+            buffers[commit["collection"]].append(row)
+
+            if time.time() - last_flush >= 5:
+                for collection, rows in buffers.items():
+                    pl.DataFrame(rows, schema=SCHEMAS[collection]).write_parquet(
+                        LAKE_DIR / collection / f"{time.time_ns()}.parquet"
+                    )
+                    rows.clear()
+
+                last_flush = time.time()
 
 
 if __name__ == "__main__":
