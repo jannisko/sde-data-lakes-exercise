@@ -1,5 +1,6 @@
 import json
 import pathlib
+from collections import Counter
 
 from websockets.sync.client import connect
 
@@ -11,15 +12,18 @@ def main():
 
     with connect("wss://jetstream1.us-east.bsky.network/subscribe") as socket:
         while True:
-            event = json.loads(socket.recv())
+            counts = Counter()
 
-            # Besides commits (records being created, updated or deleted in a
-            # user's repository), the stream also contains `identity` and
-            # `account` events, which we are not interested in.
-            if event["kind"] != "commit":
-                continue
+            for _ in range(1000):
+                event = json.loads(socket.recv())
+                if event["kind"] != "commit":
+                    continue
 
-            print(event["commit"]["collection"])
+                counts[event["commit"]["collection"]] += 1
+
+            for collection, count in counts.most_common(5):
+                print(f"{collection}: {count / counts.total():.1%}")
+            print()
 
 
 if __name__ == "__main__":
