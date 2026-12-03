@@ -15,7 +15,7 @@ Using a websocket library, open the Firehose at "wss://jetstream1.us-east.bsky.n
 Then, filter the events down to only those where `event["kind"] == "commit"`, and print out its `commit.collection` (the unique type of each event).
 You should see types such as: `app.bsky.feed.like` and `app.bsky.feed.post`.
 
-_Recommended websocket libraries: [websockets](https://pypi.org/project/websockets/) (python), [websocket](https://crates.io/crates/websocket) (rust)_
+_Recommended websocket libraries: [websockets](https://pypi.org/project/websockets/) (python), [tungstenite](https://crates.io/crates/tungstenite) (rust)_
 
 ### 1. Counting Events
 
